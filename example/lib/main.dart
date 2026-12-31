@@ -1,106 +1,90 @@
 import 'dart:async';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:image_picker/image_picker.dart';
 import 'package:passive_liveness/passive_liveness.dart';
 
 void main() {
-  runApp(const MyApp());
-}
-
-class MyApp extends StatelessWidget {
-  const MyApp({super.key});
-
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Passive Liveness Example',
+  runApp(
+    MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'Passive Liveness',
       theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
         useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF006C60)),
+        scaffoldBackgroundColor: const Color(0xFFF7FAF9),
       ),
-      home: const LivenessHomePage(),
-    );
-  }
+      home: const PhotoCheckPage(),
+    ),
+  );
 }
 
-class LivenessHomePage extends StatefulWidget {
-  const LivenessHomePage({super.key});
+class PhotoCheckPage extends StatefulWidget {
+  const PhotoCheckPage({super.key});
 
   @override
-  State<LivenessHomePage> createState() => _LivenessHomePageState();
+  State<PhotoCheckPage> createState() => _PhotoCheckPageState();
 }
 
-class _LivenessHomePageState extends State<LivenessHomePage> {
+class _PhotoCheckPageState extends State<PhotoCheckPage> {
   final _detector = PassiveLivenessDetector();
-  bool _initialized = false;
-  String _status = 'Initializing engine...';
+  final _picker = ImagePicker();
+  Uint8List? _photo;
+  LivenessResult? _result;
+  String? _error;
+  bool _picking = false;
+  bool _analyzing = false;
 
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_initDetector());
-  }
-
-  Future<void> _initDetector() async {
+  Future<void> _pick(ImageSource source) async {
+    setState(() => _picking = true);
     try {
-      await _detector.initialize();
-      setState(() {
-        _initialized = true;
-        _status = 'Detector engine ready!';
-      });
-    } on Exception catch (e) {
-      setState(() {
-        _status = 'Init error: $e';
-      });
-    }
-  }
-
-  /// Generates a valid in-memory PNG image byte array for testing.
-  Future<Uint8List> _createSampleImageBytes() async {
-    final recorder = ui.PictureRecorder();
-    Canvas(recorder, const Rect.fromLTWH(0, 0, 200, 200))
-      ..drawRect(
-        const Rect.fromLTWH(0, 0, 200, 200),
-        Paint()..color = const Color(0xFFF5D0A9),
-      )
-      ..drawOval(
-        const Rect.fromLTWH(40, 30, 120, 140),
-        Paint()..color = const Color(0xFFE5B089),
+      final file = await _picker.pickImage(
+        source: source,
+        preferredCameraDevice: CameraDevice.front,
+        maxWidth: 1024,
+        maxHeight: 1024,
+        requestFullMetadata: false,
       );
-
-    final picture = recorder.endRecording();
-    final image = await picture.toImage(200, 200);
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    image.dispose();
-    picture.dispose();
-    return byteData!.buffer.asUint8List();
-  }
-
-  Future<void> _testLiveness() async {
-    if (!_initialized) return;
-
-    try {
-      final imageBytes = await _createSampleImageBytes();
-
-      final result = await _detector.detectLivenessFromImageBytes(
-        imageBytes,
-        boundingBox:
-            const FaceBoundingBox(x: 40, y: 30, width: 120, height: 140),
-      );
-
+      if (file == null || !mounted) return;
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
       setState(() {
-        _status = 'Liveness Result: ${result.status.name.toUpperCase()}\n'
-            'Real Score: ${(result.realScore * 100).toStringAsFixed(1)}%\n'
-            'Spoof Score: ${(result.spoofScore * 100).toStringAsFixed(1)}%\n'
-            'Logit Diff: ${result.logitDiff.toStringAsFixed(2)}\n'
-            'Inference Time: ${result.inferenceTime.inMilliseconds}ms';
+        _photo = bytes;
+        _result = null;
+        _error = null;
+        _analyzing = true;
       });
-    } on Exception catch (e) {
+
+      // The model loads on first use. Reuse the detector for later photos.
+      final result = await _detector.detectLivenessFromImageBytes(bytes);
+      if (mounted) setState(() => _result = result);
+    } on PlatformException catch (error) {
+      if (!mounted) return;
       setState(() {
-        _status = 'Detection error: $e';
+        _error = switch (error.code) {
+          'camera_access_denied' ||
+          'photo_access_denied' =>
+            'Allow access in Settings or try the other photo source.',
+          'no_available_camera' => 'No camera available. Choose a photo below.',
+          'PLAY_SERVICES_FAILED' =>
+            'Check Google Play services and your connection, then try again.',
+          _ => error.message ?? 'Could not check this photo. Try another one.',
+        };
       });
+    } on Object catch (error) {
+      debugPrint('Photo check failed: $error');
+      if (mounted) {
+        setState(() => _error = 'Could not check this photo. Try another one.');
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _picking = false;
+          _analyzing = false;
+        });
+      }
     }
   }
 
@@ -112,37 +96,143 @@ class _LivenessHomePageState extends State<LivenessHomePage> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final result = _result;
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Passive Liveness Demo'),
-      ),
-      body: Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              const Icon(
-                Icons.face,
-                size: 80,
-                color: Colors.blue,
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.center_focus_strong, color: colors.primary),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Passive Liveness',
+                          style: theme.textTheme.titleMedium,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 28),
+                  Text(
+                    'Check a selfie',
+                    style: theme.textTheme.headlineLarge?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Center one face in even light. The detector analyzes '
+                    'the whole photo on this device.',
+                  ),
+                  const SizedBox(height: 20),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(24),
+                    child: ColoredBox(
+                      color: const Color(0xFFE1EFEC),
+                      child: AspectRatio(
+                        aspectRatio: 1.25,
+                        child: _photo == null
+                            ? Icon(
+                                Icons.face_rounded,
+                                size: 96,
+                                color: colors.primary,
+                              )
+                            : Image.memory(
+                                _photo!,
+                                fit: BoxFit.contain,
+                                semanticLabel: 'Selected photo',
+                                errorBuilder: (_, __, ___) =>
+                                    const Icon(Icons.broken_image_outlined),
+                              ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  Semantics(
+                    liveRegion: true,
+                    child: Row(
+                      children: [
+                        if (_analyzing)
+                          const SizedBox.square(
+                            dimension: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        else
+                          Icon(
+                            _error != null
+                                ? Icons.error_outline
+                                : result == null
+                                    ? Icons.info_outline
+                                    : result.isReal
+                                        ? Icons.check_circle_outline
+                                        : Icons.warning_amber_rounded,
+                            color:
+                                _error != null ? colors.error : colors.primary,
+                          ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Text(
+                            _analyzing
+                                ? 'Checking photo…'
+                                : _error ??
+                                    result?.message ??
+                                    'Take or choose a photo to begin.',
+                            style: theme.textTheme.titleSmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (result != null && _error == null)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 34, top: 4),
+                      child: Text(
+                        'Model score ${result.realScore.toStringAsFixed(2)}'
+                        '   ·   ${result.inferenceTime.inMilliseconds} ms',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                    ),
+                  const SizedBox(height: 24),
+                  FilledButton.icon(
+                    onPressed:
+                        _picking ? null : () => _pick(ImageSource.camera),
+                    icon: const Icon(Icons.photo_camera_outlined),
+                    label: Text(
+                      _photo == null ? 'Take a selfie' : 'Retake selfie',
+                    ),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(52),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  OutlinedButton.icon(
+                    onPressed:
+                        _picking ? null : () => _pick(ImageSource.gallery),
+                    icon: const Icon(Icons.photo_library_outlined),
+                    label: const Text('Choose a photo'),
+                    style: OutlinedButton.styleFrom(
+                      minimumSize: const Size.fromHeight(52),
+                    ),
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    'This demo estimates liveness. It cannot confirm identity '
+                    'or whether a face is present.',
+                    textAlign: TextAlign.center,
+                    style: theme.textTheme.bodySmall,
+                  ),
+                ],
               ),
-              const SizedBox(height: 24),
-              Text(
-                _status,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 32),
-              ElevatedButton.icon(
-                onPressed: _initialized ? _testLiveness : null,
-                icon: const Icon(Icons.play_arrow),
-                label: const Text('Run Test Liveness'),
-              ),
-            ],
+            ),
           ),
         ),
       ),

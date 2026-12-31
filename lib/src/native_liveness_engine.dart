@@ -79,8 +79,10 @@ class NativeLivenessEngine {
       'inputData': tensorData.buffer.asUint8List(),
     });
 
-    if (result == null || result.length < 2) {
-      return [0.0, 0.0];
+    if (result == null ||
+        (result.length != 2 && result.length != 3) ||
+        result.any((value) => value is! num || !value.isFinite)) {
+      throw StateError('Expected two or three finite logits from TFLite.');
     }
 
     final double realLogit;
