@@ -52,7 +52,12 @@ class LivenessResult {
     this.moireHighFreqRatio,
     this.meanLuminance,
     this.isLowLight = false,
-  })  : rawRealScore = rawRealScore ?? realScore,
+    bool pending = false,
+  })  : needsRetry = pending ||
+            status == LivenessStatus.tooFar ||
+            status == LivenessStatus.tooClose ||
+            status == LivenessStatus.invalidAspectRatio,
+        rawRealScore = rawRealScore ?? realScore,
         rawSpoofScore = rawSpoofScore ?? spoofScore,
         rawLogitDiff = rawLogitDiff ?? logitDiff,
         rawIsReal = rawIsReal ?? isReal;
@@ -65,6 +70,7 @@ class LivenessResult {
     bool isLowLight = false,
   }) {
     return LivenessResult(
+      pending: true,
       isReal: false,
       status: status,
       realScore: 0.5,
@@ -142,6 +148,24 @@ class LivenessResult {
 
   /// Human-readable status classification (`real`, `spoof`, `tooFar`, etc.).
   final LivenessStatus status;
+
+  /// The frame needs another capture before a decision can be made.
+  final bool needsRetry;
+
+  /// True for a spoof decision, excluding positioning and pending frames.
+  bool get isSpoof => !isReal && !needsRetry;
+
+  /// A short English prompt. Use [status] to supply localized wording.
+  String get message => switch (status) {
+        LivenessStatus.tooFar => 'Move closer to the camera.',
+        LivenessStatus.tooClose => 'Move farther from the camera.',
+        LivenessStatus.invalidAspectRatio => 'Face the camera straight on.',
+        _ when needsRetry => 'Hold still for a moment.',
+        LivenessStatus.real => 'The image appears live.',
+        LivenessStatus.spoof => 'Liveness could not be confirmed.',
+        LivenessStatus.printSpoof => 'Possible printed photo detected.',
+        LivenessStatus.screenReplaySpoof => 'Possible screen replay detected.',
+      };
 
   /// Softmax probability of being a real face (0.0 to 1.0).
   final double realScore;
@@ -226,6 +250,8 @@ class LivenessResult {
   /// Convert result to a JSON map representation.
   Map<String, dynamic> toJson() => {
         'isReal': isReal,
+        'needsRetry': needsRetry,
+        'isSpoof': isSpoof,
         'status': status.name,
         'realScore': realScore,
         'spoofScore': spoofScore,

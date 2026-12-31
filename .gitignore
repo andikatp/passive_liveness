@@ -28,6 +28,7 @@ doc/
 .dart_tool/
 .flutter-plugins-dependencies
 /build/
+/example/build/
 /coverage/
 face-antispoof-onnx/ 
 .agents/
@@ -57,5 +58,8 @@ local.properties
 /ios/DerivedData
 *.xcworkspace
 *.xcodeproj
+!example/ios/Runner.xcodeproj/
+!example/ios/Runner.xcworkspace/
+!example/ios/Runner.xcodeproj/project.xcworkspace/
 
 /assets/best_model_old.tflite

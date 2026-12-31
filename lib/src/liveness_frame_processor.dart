@@ -7,8 +7,10 @@ import 'package:passive_liveness/src/models/liveness_result.dart';
 import 'package:passive_liveness/src/passive_liveness_detector.dart';
 import 'package:passive_liveness/src/utils/liveness_logger.dart';
 
-/// Helper to handle live camera frame streaming without UI lag
-/// or frame dropping.
+/// Throttles a camera stream and skips unstable face boxes.
+///
+/// A non-null result always belongs to the submitted frame. Call [reset]
+/// when changing subjects, restarting the stream or losing the face.
 class LivenessFrameProcessor {
   /// Creates a [LivenessFrameProcessor] with the given [detector]
   /// and [throttleInterval].
@@ -29,12 +31,14 @@ class LivenessFrameProcessor {
   /// Previous frame bounding box for motion stability check.
   ui.Rect? _lastFaceBox;
 
-  /// Cached previous inference result returned when frame is unstable due to
-  /// motion.
-  LivenessResult? _lastResult;
-
   /// Whether a frame is currently being processed.
   bool get isProcessing => _isProcessing;
+
+  bool get _shouldSkip {
+    final last = _lastProcessedTime;
+    return _isProcessing ||
+        (last != null && DateTime.now().difference(last) < throttleInterval);
+  }
 
   /// Checks whether the face bounding box is stable relative to the previous
   /// frame.
@@ -77,7 +81,7 @@ class LivenessFrameProcessor {
   }
 
   /// Processes a single camera frame directly from a Flutter `CameraImage`
-  /// instance.
+  /// instance. See [processBufferFrame] for when a frame is skipped.
   Future<LivenessResult?> processCameraFrame(
     dynamic cameraImage, {
     FaceBoundingBox? boundingBox,
@@ -86,9 +90,10 @@ class LivenessFrameProcessor {
     double threshold = 0.0,
     double expansionFactor = 1.5,
     bool enableProximityGate = true,
-  }) {
+  }) async {
+    if (_shouldSkip) return null;
     final buffer = LivenessImageBuffer.fromCameraImage(cameraImage);
-    return processBufferFrame(
+    return await processBufferFrame(
       buffer,
       boundingBox: boundingBox,
       rotation: rotation,
@@ -105,7 +110,9 @@ class LivenessFrameProcessor {
   /// to prevent UI lag,
   /// and automatically bypasses inference during user motion blur.
   ///
-  /// Returns `null` if the processor is busy or within the throttle interval.
+  /// Returns `null` for busy, throttled or reset frames. With a [boundingBox],
+  /// the first frame establishes a baseline and movement skips inference
+  /// until the box stabilizes. These frames also return `null`.
   Future<LivenessResult?> processBufferFrame(
     LivenessImageBuffer buffer, {
     FaceBoundingBox? boundingBox,
@@ -115,32 +122,21 @@ class LivenessFrameProcessor {
     double expansionFactor = 1.5,
     bool enableProximityGate = true,
   }) async {
-    final now = DateTime.now();
-
-    if (_isProcessing) {
-      return null;
-    }
-
-    if (_lastProcessedTime != null &&
-        now.difference(_lastProcessedTime!) < throttleInterval) {
-      return null;
-    }
+    if (_shouldSkip) return null;
 
     _isProcessing = true;
-    _lastProcessedTime = now;
+    _lastProcessedTime = DateTime.now();
 
     try {
       if (boundingBox != null) {
-        final rect = ui.Rect.fromLTWH(
-          boundingBox.x,
-          boundingBox.y,
-          boundingBox.width,
-          boundingBox.height,
-        );
+        final rect = boundingBox.toRect();
         final isStable = _isFaceStable(rect, buffer.width, buffer.height);
         if (!isStable) {
-          return _lastResult ?? LivenessResult.pending();
+          detector.resetEma();
+          return null;
         }
+      } else {
+        _lastFaceBox = null;
       }
 
       final result = await detector.detectLivenessFromBuffer(
@@ -152,8 +148,9 @@ class LivenessFrameProcessor {
         expansionFactor: expansionFactor,
         enableProximityGate: enableProximityGate,
       );
-      _lastResult = result;
-      return result;
+      // A reset during inference invalidates this frame. Keep the busy
+      // flag until finally so the next session can't overlap this call.
+      return _lastProcessedTime == null ? null : result;
     } finally {
       _isProcessing = false;
     }
@@ -161,10 +158,8 @@ class LivenessFrameProcessor {
 
   /// Reset internal frame processor state and clear detector EMA tracker.
   void reset() {
-    _isProcessing = false;
     _lastProcessedTime = null;
     _lastFaceBox = null;
-    _lastResult = null;
     detector.resetEma();
   }
 }

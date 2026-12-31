@@ -69,6 +69,35 @@ class ImagePreprocessor {
     return val;
   }
 
+  /// Resolves an optional face box into raw buffer coordinates.
+  ///
+  /// The default full-frame box is already in buffer space. Only a supplied
+  /// box can refer to the rotated preview.
+  static FaceBoundingBox resolveCropBox(
+    LivenessImageBuffer buffer, {
+    FaceBoundingBox? boundingBox,
+    int rotation = 0,
+    bool? isRotatedBoundingBox,
+  }) {
+    if (boundingBox == null) {
+      return FaceBoundingBox(
+        x: 0,
+        y: 0,
+        width: buffer.width.toDouble(),
+        height: buffer.height.toDouble(),
+      );
+    }
+    final angle = rotation % 360;
+    final isRotated = isRotatedBoundingBox ??
+        ((angle == 90 || angle == 270) &&
+            (Platform.isAndroid ||
+                boundingBox.centerY > buffer.height ||
+                boundingBox.centerX > buffer.width));
+    return isRotated
+        ? boundingBox.toRawBufferSpace(buffer.width, buffer.height, angle)
+        : boundingBox;
+  }
+
   /// Preprocesses a raw camera [LivenessImageBuffer] into a Float32 tensor.
   ///
   /// Stores normalized RGB/BGR pixel values in Float32 format.
@@ -94,23 +123,12 @@ class ImagePreprocessor {
     final rawH = buffer.height;
     final normRotation = ((rotation % 360) + 360) % 360;
 
-    final faceBbox = boundingBox ??
-        FaceBoundingBox(
-          x: 0,
-          y: 0,
-          width: rawW.toDouble(),
-          height: rawH.toDouble(),
-        );
-
-    // Auto-detect if bounding box is in rotated frame space [0..rotW, 0..rotH]
-    final isRotated = isRotatedBoundingBox ??
-        (Platform.isAndroid && (normRotation == 90 || normRotation == 270)) ||
-            ((normRotation == 90 || normRotation == 270) &&
-                (faceBbox.centerY > rawH || faceBbox.centerX > rawW));
-
-    final effectiveBbox = isRotated
-        ? faceBbox.toRawBufferSpace(rawW, rawH, normRotation)
-        : faceBbox;
+    final effectiveBbox = resolveCropBox(
+      buffer,
+      boundingBox: boundingBox,
+      rotation: normRotation,
+      isRotatedBoundingBox: isRotatedBoundingBox,
+    );
 
     // Strictly 1:1 square crop calculation (baseSide = max(w, h)) preserving
     // trained 37.0% facial scale:
@@ -729,21 +747,12 @@ class ImagePreprocessor {
     final rawH = buffer.height;
     final normRotation = ((rotation % 360) + 360) % 360;
 
-    final faceBbox = boundingBox ??
-        FaceBoundingBox(
-          x: 0,
-          y: 0,
-          width: rawW.toDouble(),
-          height: rawH.toDouble(),
-        );
-
-    final isRotated = isRotatedBoundingBox ??
-        (Platform.isAndroid && (normRotation == 90 || normRotation == 270)) ||
-            ((normRotation == 90 || normRotation == 270) &&
-                (faceBbox.centerY > rawH || faceBbox.centerX > rawW));
-    final effectiveBbox = isRotated
-        ? faceBbox.toRawBufferSpace(rawW, rawH, normRotation)
-        : faceBbox;
+    final effectiveBbox = resolveCropBox(
+      buffer,
+      boundingBox: boundingBox,
+      rotation: normRotation,
+      isRotatedBoundingBox: isRotatedBoundingBox,
+    );
 
     final boxW = math.max(1, effectiveBbox.width);
     final boxH = math.max(1, effectiveBbox.height);

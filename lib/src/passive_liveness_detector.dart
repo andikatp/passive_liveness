@@ -1,8 +1,8 @@
 import 'dart:io';
 import 'dart:math' as math;
-import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show FlutterError;
 import 'package:flutter/services.dart';
 import 'package:passive_liveness/src/models/face_bounding_box.dart';
 import 'package:passive_liveness/src/models/liveness_image_buffer.dart';
@@ -18,9 +18,9 @@ import 'package:passive_liveness/src/utils/liveness_logger.dart';
 
 /// Core passive liveness detector engine using native TFLite inference.
 ///
-/// Uses native platform channels for model inference:
-/// - **Android**: Google Play Services TFLite (0 MB size impact)
-/// - **iOS**: TensorFlowLiteSwift (~3-5 MB size impact)
+/// The first detection loads the bundled model. To warm it up or choose a
+/// custom model, await [initialize] before sending any images. Reuse the
+/// detector for the session and call [dispose] when finished.
 ///
 /// All image preprocessing and heuristic analysis runs in Dart.
 /// Only the neural network inference is delegated to native code.
@@ -38,13 +38,15 @@ class PassiveLivenessDetector {
   /// Default Exponential Moving Average (EMA) alpha for score smoothing.
   static const double defaultEmaAlpha = 0.3;
 
-  /// Default recommended luminance threshold (0..255) for low-light face
-  /// auto-acceptance.
+  /// Optional luminance threshold (0..255) for low-light auto-acceptance.
+  /// Leave this disabled to avoid accepting frames based on brightness.
   static const double defaultLowLightThreshold = 70;
 
   final NativeLivenessEngine _engine = NativeLivenessEngine();
 
-  bool _isInitialized = false;
+  Future<void>? _initializing;
+  Future<void>? _closing;
+  bool _allowAutoInitialize = true;
 
   /// Input tensor shape of the loaded model
   /// (e.g. [1, 128, 128, 3] or [1, 3, 128, 128]).
@@ -58,6 +60,7 @@ class PassiveLivenessDetector {
 
   /// The current Exponential Moving Average (EMA) of the real score.
   double? _emaRealScore;
+  int _emaGeneration = 0;
 
   /// Returns the current EMA real score.
   double? get emaRealScore => _emaRealScore;
@@ -65,47 +68,45 @@ class PassiveLivenessDetector {
   /// Resets the EMA real score tracker.
   void resetEma() {
     _emaRealScore = null;
+    _emaGeneration++;
   }
 
   /// Whether the detector is initialized and ready for inference.
-  bool get isInitialized => _isInitialized && _engine.isModelLoaded;
-
-  FaceBoundingBox? _resolveRawBoundingBox(
-    LivenessImageBuffer buffer, {
-    required int rotation,
-    FaceBoundingBox? boundingBox,
-    bool? isRotatedBoundingBox,
-  }) {
-    if (boundingBox == null) return null;
-
-    final normRotation = ((rotation % 360) + 360) % 360;
-    final isRotated = isRotatedBoundingBox ??
-        (Platform.isAndroid && (normRotation == 90 || normRotation == 270)) ||
-            ((normRotation == 90 || normRotation == 270) &&
-                (boundingBox.centerY > buffer.height ||
-                    boundingBox.centerX > buffer.width));
-
-    return isRotated
-        ? boundingBox.toRawBufferSpace(
-            buffer.width,
-            buffer.height,
-            normRotation,
-          )
-        : boundingBox;
-  }
+  bool get isInitialized => _closing == null && _engine.isModelLoaded;
 
   /// Initialize the native TFLite model for passive liveness detection.
   ///
-  /// Loads the model bytes and sends them to the native platform (Android/iOS)
-  /// for interpreter initialization. On Android, this uses Google Play Services
-  /// TFLite runtime (0 MB APK impact). On iOS, it uses TensorFlowLiteSwift.
+  /// Optional for the bundled model. Concurrent calls share the first load.
+  /// To change models, await [dispose] and then call [initialize] again.
   Future<void> initialize({
     String? assetPath,
     String? filePath,
     Uint8List? modelBytes,
     ModelClassOrder classOrder = ModelClassOrder.realFirst,
+  }) {
+    if (_closing != null) {
+      return Future.error(StateError('Await dispose() before initializing.'));
+    }
+    if (isInitialized) return Future.value();
+    return _initializing ??= _loadModel(
+      assetPath: assetPath,
+      filePath: filePath,
+      modelBytes: modelBytes,
+      classOrder: classOrder,
+    ).whenComplete(() => _initializing = null);
+  }
+
+  Future<void> _loadModel({
+    required String? assetPath,
+    required String? filePath,
+    required Uint8List? modelBytes,
+    required ModelClassOrder classOrder,
   }) async {
-    if (_isInitialized) return;
+    // Never silently switch to the bundled model after a custom load fails.
+    _allowAutoInitialize = assetPath == null &&
+        filePath == null &&
+        modelBytes == null &&
+        classOrder == ModelClassOrder.realFirst;
 
     Uint8List bytes;
 
@@ -114,14 +115,16 @@ class PassiveLivenessDetector {
     } else if (filePath != null) {
       bytes = await File(filePath).readAsBytes();
     } else {
-      final path = assetPath ?? defaultAssetPath;
+      ByteData data;
       try {
-        final bd = await rootBundle.load(path);
-        bytes = bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes);
-      } on Exception catch (_) {
-        final bd = await rootBundle.load(fallbackAssetPath);
-        bytes = bd.buffer.asUint8List(bd.offsetInBytes, bd.lengthInBytes);
+        data = await rootBundle.load(assetPath ?? defaultAssetPath);
+        // rootBundle reports missing assets as FlutterError.
+        // ignore: avoid_catching_errors
+      } on FlutterError {
+        if (assetPath != null) rethrow;
+        data = await rootBundle.load(fallbackAssetPath);
       }
+      bytes = Uint8List.sublistView(data);
     }
 
     await _engine.loadModel(bytes, classOrder: classOrder);
@@ -132,12 +135,20 @@ class PassiveLivenessDetector {
       isNativeNchw: _engine.isNativeNchw,
       targetSize: _engine.modelTargetSize,
     );
-
-    _isInitialized = true;
   }
 
-  Future<List<double>> _runInference({required Float32List tensorData}) async {
-    return await _engine.runInference(tensorData);
+  Future<void> _ensureInitialized() async {
+    if (_initializing != null) {
+      await _initializing;
+    } else if (_allowAutoInitialize) {
+      await initialize();
+    }
+    if (!isInitialized) {
+      throw StateError(
+        'Detector unavailable. Call initialize() after disposal or a '
+        'failed custom model load.',
+      );
+    }
   }
 
   /// Evaluates liveness directly from a Flutter `CameraImage` instance.
@@ -189,12 +200,8 @@ class PassiveLivenessDetector {
   /// Returns a [LivenessResult] containing `isReal`, classification `status`,
   /// real/spoof confidence scores, and detailed physical heuristic metrics.
   ///
-  /// ### Simple Usage (Recommended)
-  /// All multi-layer anti-spoofing heuristic engines (Proximity Gate,
-  /// Micro-Texture Analysis, YCbCr Color Space Analysis, and 2D Laplacian
-  /// High-Res Screen Analysis) are **enabled by default** with optimal
-  /// production settings. You only need to pass the camera [buffer] and
-  /// optional [boundingBox] & [rotation]:
+  /// Pass [boundingBox] for a face crop and positioning feedback. Without
+  /// one, the entire image is used and face presence is not checked.
   ///
   /// ```dart
   /// final result = await detector.detectLivenessFromBuffer(
@@ -203,11 +210,7 @@ class PassiveLivenessDetector {
   ///   rotation: sensorRotation, // Sensor rotation in degrees (0, 90, 180, 270)
   /// );
   ///
-  /// if (result.isReal) {
-  ///   print('Real face verified!');
-  /// } else {
-  ///   print('Spoof detected: ${result.status.name}');
-  /// }
+  /// print(result.message);
   /// ```
   ///
   /// ### Parameters:
@@ -219,7 +222,8 @@ class PassiveLivenessDetector {
   ///   frame space.
   /// - [expansionFactor]: Square crop margin around bounding box
   ///   (default `1.5x`).
-  /// - [emaAlpha]: Exponential Moving Average smoothing factor (default `0.3`).
+  /// - [emaAlpha]: Stream smoothing factor (default `0.3`). Pass `null` for
+  ///   an independent image that neither reads nor updates stream history.
   /// - [enableProximityGate]: Enable face area coverage validation.
   /// - [enableTextureAnalysis]: Enable LBP halftone & HOG grid analysis.
   /// - [enableColorSpaceAnalysis]: Enable YCbCr chrominance variance analysis.
@@ -231,7 +235,7 @@ class PassiveLivenessDetector {
     bool? isRotatedBoundingBox,
     double threshold = 0.0,
     double expansionFactor = ImagePreprocessor.defaultExpansionFactor,
-    double emaAlpha = defaultEmaAlpha,
+    double? emaAlpha = defaultEmaAlpha,
     bool enableProximityGate = true,
     bool enableTextureAnalysis = true,
     bool enableColorSpaceAnalysis = true,
@@ -247,32 +251,26 @@ class PassiveLivenessDetector {
     const colorSpaceAnalyzer = ColorSpaceAnalyzer();
     const highResScreenAnalyzer = HighResScreenAnalyzer();
     const moireAnalyzer = FftMoireAnalyzer();
-    if (!isInitialized) {
-      throw StateError(
-        'PassiveLivenessDetector is not initialized. Call initialize() first.',
-      );
-    }
+    final generation = _emaGeneration;
+    if (!isInitialized) await _ensureInitialized();
 
     final stopwatch = Stopwatch()..start();
-    final rawBoundingBox = _resolveRawBoundingBox(
-      buffer,
-      boundingBox: boundingBox,
-      rotation: rotation,
-      isRotatedBoundingBox: isRotatedBoundingBox,
-    );
-
-    Uint8List? cachedHighResCrop;
-    Uint8List getHighResCrop() {
-      return cachedHighResCrop ??= ImagePreprocessor.extractHighResCrop(
-        buffer,
-        boundingBox: boundingBox,
-        rotation: rotation,
-        isRotatedBoundingBox: isRotatedBoundingBox,
-      );
-    }
+    final rawBoundingBox = boundingBox == null
+        ? null
+        : ImagePreprocessor.resolveCropBox(
+            buffer,
+            boundingBox: boundingBox,
+            rotation: rotation,
+            isRotatedBoundingBox: isRotatedBoundingBox,
+          );
 
     // Measure mean luminance (brightness) of the face crop
-    final faceCrop = getHighResCrop();
+    final faceCrop = ImagePreprocessor.extractHighResCrop(
+      buffer,
+      boundingBox: rawBoundingBox,
+      rotation: rotation,
+      isRotatedBoundingBox: false,
+    );
     var sumLuma = 0;
     for (var i = 0; i < faceCrop.length; i++) {
       sumLuma += faceCrop[i];
@@ -317,9 +315,8 @@ class PassiveLivenessDetector {
     var isScreenGridSpoof = false;
 
     if (enableTextureAnalysis) {
-      final highResCrop = getHighResCrop();
       final textureResult = textureAnalyzer.analyzeGrayscaleCrop(
-        highResCrop,
+        faceCrop,
         256,
         256,
       );
@@ -366,9 +363,8 @@ class PassiveLivenessDetector {
     double? laplacianDelta;
 
     if (enableHighResScreenAnalysis) {
-      final highResCrop = getHighResCrop();
       final highResResult = highResScreenAnalyzer.analyzeGrayscaleCrop(
-        highResCrop,
+        faceCrop,
         256,
         256,
       );
@@ -393,9 +389,8 @@ class PassiveLivenessDetector {
     var isMoireSpoof = false;
 
     if (enableMoireAnalysis) {
-      final highResCrop = getHighResCrop();
       final moireResult = moireAnalyzer.analyzeGrayscaleCrop(
-        highResCrop,
+        faceCrop,
         256,
         256,
       );
@@ -425,9 +420,9 @@ class PassiveLivenessDetector {
 
     final tensorData = ImagePreprocessor.preprocessBufferToTensor(
       buffer,
-      boundingBox: boundingBox,
+      boundingBox: rawBoundingBox,
       rotation: rotation,
-      isRotatedBoundingBox: isRotatedBoundingBox,
+      isRotatedBoundingBox: false,
       expansionFactor: effectiveExpansion,
       targetSize: effectiveTargetSize,
       useNchw: effectiveUseNchw,
@@ -438,7 +433,7 @@ class PassiveLivenessDetector {
 
     LivenessLogger.logTensorStats(tensorData, inputShape: modelInputShape);
 
-    final logits = await _runInference(tensorData: tensorData);
+    final logits = await _engine.runInference(tensorData);
     stopwatch.stop();
 
     const realIdx = 0;
@@ -463,20 +458,17 @@ class PassiveLivenessDetector {
       isLowLight: isLowLight,
     );
 
-    // Balanced EMA Calculation:
-    final currentRealProb = 1.0 / (1.0 + math.exp(spoofLogit - realLogit));
-
-    final double effectiveAlpha;
-    if (_emaRealScore == null) {
-      _emaRealScore = currentRealProb;
-      effectiveAlpha = 1.0;
-    } else {
-      effectiveAlpha = emaAlpha;
-      _emaRealScore = (currentRealProb * effectiveAlpha) +
-          (_emaRealScore! * (1.0 - effectiveAlpha));
+    final currentRealProb = rawResult.realScore;
+    var score = currentRealProb;
+    if (emaAlpha != null && generation == _emaGeneration) {
+      final previous = _emaRealScore;
+      if (previous != null) {
+        score = currentRealProb * emaAlpha + previous * (1.0 - emaAlpha);
+      }
+      _emaRealScore = score;
     }
 
-    final safeEma = _emaRealScore!.clamp(1e-7, 1.0 - 1e-7);
+    final safeEma = score.clamp(1e-7, 1.0 - 1e-7);
     final spoofScoreEma = 1.0 - safeEma;
     final smoothedDiff = math.log(safeEma / (1.0 - safeEma));
 
@@ -603,14 +595,12 @@ class PassiveLivenessDetector {
     return result;
   }
 
-  /// Runs passive face liveness and anti-spoofing detection directly on raw
-  /// image bytes ([Uint8List]).
-  ///
-  /// Evaluates static photo bytes (e.g. JPEG, PNG) using the full anti-spoofing
-  /// heuristic suite (micro-texture, YCbCr chrominance, 2D Laplacian screen).
+  /// Evaluates one encoded image (e.g. JPEG or PNG) independently of previous
+  /// images, without changing the camera stream's smoothing history.
+  /// For raw pixel planes use [detectLivenessFromBuffer].
   ///
   /// ### Parameters:
-  /// - [imageBytes]: The raw image file bytes (`Uint8List`).
+  /// - [imageBytes]: The encoded image file bytes (`Uint8List`).
   /// - [boundingBox]: Optional facial bounding box. If `null`, evaluates frame.
   /// - [threshold]: Logit decision threshold (default `0.0`).
   /// - [expansionFactor]: Square crop margin around face box (default `1.5x`).
@@ -626,55 +616,46 @@ class PassiveLivenessDetector {
     NormalizationScheme normalizationScheme = NormalizationScheme.zeroToOne,
     bool? enableContrastStretch,
   }) async {
-    if (!isInitialized) {
-      throw StateError(
-        'PassiveLivenessDetector is not initialized. Call initialize() first.',
-      );
-    }
-
-    final codec = await ui.instantiateImageCodec(imageBytes);
-    final frameInfo = await codec.getNextFrame();
-    final image = frameInfo.image;
-    final byteData = await image.toByteData();
-
-    if (byteData == null) {
-      image.dispose();
-      codec.dispose();
-      throw ArgumentError('Failed to extract raw RGBA pixel bytes from image.');
-    }
-
-    final rgbaBytes = byteData.buffer.asUint8List();
-    final width = image.width;
-    final height = image.height;
-
-    image.dispose();
-    codec.dispose();
-
-    final buffer = LivenessImageBuffer(
-      width: width,
-      height: height,
-      format: LivenessImageFormat.rgba8888,
-      planes: [
-        LivenessImagePlane(
-          bytes: rgbaBytes,
-          bytesPerRow: width * 4,
-          bytesPerPixel: 4,
-        ),
-      ],
-    );
-
     return await detectLivenessFromBuffer(
-      buffer,
+      await _decodePhoto(imageBytes),
       boundingBox: boundingBox,
       threshold: threshold,
       expansionFactor: expansionFactor,
-      enableProximityGate:
-          false, // Proximity gate is disabled for static image crops
+      emaAlpha: null,
+      enableProximityGate: false,
       lowLightThreshold: lowLightThreshold,
       isBgr: isBgr,
       normalizationScheme: normalizationScheme,
       enableContrastStretch: enableContrastStretch,
     );
+  }
+
+  Future<LivenessImageBuffer> _decodePhoto(Uint8List bytes) async {
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      codec = await ui.instantiateImageCodec(bytes);
+      image = (await codec.getNextFrame()).image;
+      final data = await image.toByteData();
+      if (data == null) {
+        throw const FormatException('Could not read the image pixels.');
+      }
+      return LivenessImageBuffer(
+        width: image.width,
+        height: image.height,
+        format: LivenessImageFormat.rgba8888,
+        planes: [
+          LivenessImagePlane(
+            bytes: Uint8List.sublistView(data),
+            bytesPerRow: image.width * 4,
+            bytesPerPixel: 4,
+          ),
+        ],
+      );
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
   }
 
   /// Runs passive face liveness and anti-spoofing detection directly on a
@@ -712,10 +693,20 @@ class PassiveLivenessDetector {
     );
   }
 
-  /// Close native TFLite interpreter and clear EMA tracker.
-  Future<void> dispose() async {
+  /// Close the native interpreter and clear smoothing history.
+  /// To reuse this detector after disposal, explicitly call [initialize].
+  Future<void> dispose() => _closing ??= _close().whenComplete(() {
+        _closing = null;
+      });
+
+  Future<void> _close() async {
+    _allowAutoInitialize = false;
     resetEma();
+    try {
+      await _initializing;
+    } on Object {
+      // The caller of initialize already receives the load error.
+    }
     await _engine.close();
-    _isInitialized = false;
   }
 }

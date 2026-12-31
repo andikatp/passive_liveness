@@ -6,8 +6,8 @@ import 'package:passive_liveness/src/models/liveness_result.dart';
 class LivenessLogger {
   const LivenessLogger._();
 
-  /// Global flag to enable or disable diagnostic print/developer logging.
-  static bool enableLogging = true;
+  /// Opt in to per-frame diagnostic output while debugging.
+  static bool enableLogging = false;
 
   /// Log a message with standard `[PASSIVE_LIVENESS]` prefix.
   static void log(String message) {

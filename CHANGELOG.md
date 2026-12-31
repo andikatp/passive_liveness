@@ -1,3 +1,12 @@
+## 0.2.0
+
+- The first detection loads the bundled model automatically. Explicit initialization remains available for warm-up and custom models.
+- File and encoded image checks no longer read or update the camera stream's score history.
+- Added `LivenessResult.message`, `needsRetry` and `isSpoof` to distinguish positioning feedback from decisions.
+- Stream processors return `null` for baseline, moving and reset frames instead of reporting a spoof or reusing the last decision. Full-frame input stays in raw coordinates when the image rotates.
+- Invalid native logits now raise a `StateError`. Diagnostic logging is opt-in via `LivenessLogger.enableLogging`.
+- Added runnable Android and iOS photo examples with camera and gallery input.
+
 ## 0.1.3
 
 - **Genuine 3D Depth Rescue (Dark Skin / Textured Faces)**: Added a multi-factor decision rescue safeguard for legitimate users with dark or highly textured skin whose neural scores drop due to out-of-distribution logit suppression. The heuristics now intervene to safely rescue the decision to `REAL` if strong 3D focal depth ($\Delta_{\text{Lap}} \ge 0.30$) is detected alongside zero physical spoof signals (no Moiré, screen grids, or 2D flatness).
