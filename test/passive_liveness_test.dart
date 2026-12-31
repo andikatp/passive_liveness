@@ -601,7 +601,7 @@ void main() {
         );
 
         final result = await detector.detectLivenessFromBuffer(buffer);
-        expect(result.realLogit, equals(3.5));
+        expect(result.realLogit, equals(4.5));
         expect(result.spoofLogit, equals(0.5));
 
         await detector.dispose();
@@ -635,9 +635,9 @@ void main() {
         );
 
         final result = await detector.detectLivenessFromBuffer(buffer);
-        // Mock method channel returns [3.5, 0.5].
-        // With spoofFirst: index 0 (3.5) = spoof, index 1 (0.5) = real
-        expect(result.spoofLogit, equals(3.5));
+        // Mock method channel returns [4.5, 0.5].
+        // With spoofFirst: index 0 (4.5) = spoof, index 1 (0.5) = real
+        expect(result.spoofLogit, equals(4.5));
         expect(result.realLogit, equals(0.5));
 
         await detector.dispose();
@@ -754,7 +754,7 @@ void main() {
           enableProximityGate: false,
         );
 
-        // Mock returns [3.5, 0.5] by default, rawIsReal = true
+        // Mock returns [4.5, 0.5] by default, rawIsReal = true
         expect(result.rawIsReal, isTrue);
         expect(result.isReal, isTrue);
         expect(result.status, equals(LivenessStatus.real));
@@ -847,7 +847,7 @@ void main() {
           enableProximityGate: false,
         );
 
-        // Model returns [3.5, 0.5] (logitDiff = 3.0), ensure it stays REAL
+        // Model returns [4.5, 0.5] (logitDiff = 4.0), ensure it stays REAL
         expect(result.rawIsReal, isTrue);
         expect(result.isReal, isTrue);
         expect(result.status, equals(LivenessStatus.real));
